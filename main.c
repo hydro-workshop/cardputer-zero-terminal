@@ -13,11 +13,39 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <vterm.h>
 
 enum { MAX_COLS = 64, MAX_ROWS = 16, HISTORY = 96 };
 static int master = -1;
+static pid_t shell_pid = -1;
+static volatile sig_atomic_t closing;
+
+static void stop(int signal)
+{
+    closing = 1;
+}
+
+static void close_session(void)
+{
+    if (shell_pid > 0)
+        kill(shell_pid, SIGHUP);
+    if (master >= 0)
+        close(master);
+    if (shell_pid <= 0)
+        return;
+    // Give the interactive shell a chance to hang up jobs in other process groups.
+    const struct timespec pause = {.tv_nsec = 10000000};
+    for (int i = 0; i < 15; ++i) {
+        if (waitpid(shell_pid, NULL, WNOHANG) != 0)
+            return;
+        nanosleep(&pause, NULL);
+    }
+    kill(shell_pid, SIGKILL);
+    waitpid(shell_pid, NULL, 0);
+}
+
 static VTerm *term;
 static VTermScreen *screen;
 static int cols, rows, history_count, history_next, offset;
@@ -107,6 +135,7 @@ static bool launch(const char *shell)
         execl(shell, name + 1, "-i", (char *)NULL);
         _exit(127);
     }
+    shell_pid = child;
     return fcntl(master, F_SETFL, O_NONBLOCK) == 0;
 }
 
@@ -121,6 +150,10 @@ int main(int argc, char **argv)
     struct passwd *account = getpwuid(getuid());
     if (!account || !account->pw_shell || account->pw_shell[0] != '/')
         return 1;
+    struct sigaction handle = {.sa_handler = stop};
+    sigemptyset(&handle.sa_mask);
+    if (sigaction(SIGTERM, &handle, NULL) < 0 || sigaction(SIGHUP, &handle, NULL) < 0)
+        return 1;
     const char hello[] = "CZAPP 1 terminal " APP_VERSION;
     if (send(1, hello, sizeof(hello) - 1, MSG_NOSIGNAL) < 0)
         return 1;
@@ -131,7 +164,7 @@ int main(int argc, char **argv)
     char keys[257], output[4096];
     char input[4096];
     size_t queued = 0;
-    for (;;) {
+    while (!closing) {
         struct pollfd channels[] = {{0, POLLIN, 0}, {master, POLLIN | (queued ? POLLOUT : 0), 0}};
         int ready = poll(channels, 2, dirty ? 30 : -1);
         if (ready < 0 && errno == EINTR)
@@ -210,10 +243,8 @@ int main(int argc, char **argv)
         if (dirty && screen && frame())
             dirty = false;
     }
-    if (master >= 0)
-        close(master);
+    close_session();
     if (term)
         vterm_free(term);
-    waitpid(-1, NULL, WNOHANG);
     return 0;
 }
